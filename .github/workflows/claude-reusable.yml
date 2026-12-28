@@ -60,8 +60,7 @@ jobs:
           fi
 
       # PRコメント経由の実行では claude-code-action が PR ブランチへ checkout する。
-      # 注入で dirty になった状態で別ブランチへ checkout すると失敗するため、
-      # 注入より先に PR ブランチへ切り替えておく（action 内の checkout は no-op になる）。
+      # 先に PR ブランチへ切り替えておく（action 内の checkout は no-op になる）。
       - name: Checkout PR branch (PR comment runs)
         if: |
           (github.event_name == 'issue_comment' && github.event.issue.pull_request != null) ||
@@ -83,7 +82,11 @@ jobs:
             echo "WARN: PR ブランチを特定できませんでした。checkout をスキップします"
           fi
 
-      - name: Inject MNML company policy and dev rules into CLAUDE.md
+      # Issue #6: 会社方針と開発ルールは、リポジトリの CLAUDE.md ではなくユーザー単位の
+      # ~/.claude/CLAUDE.md に置く。checkout の外なので、開発AIのコミットに混ざらない。
+      # PR コメントからの起動では、action がリポジトリの CLAUDE.md と .claude/ をベースブランチの
+      # 内容に戻すため、リポジトリ側に書いても開発AIには届かない。ユーザー単位なら届く。
+      - name: Install MNML company policy and dev rules (user-level CLAUDE.md)
         env:
           GH_TOKEN: ${{ secrets.GH_ADMIN_PAT || github.token }}
         run: |
@@ -94,14 +97,12 @@ jobs:
           DEV_RULES=$(gh api repos/MNML-LLC/mnml-agents/contents/agents/CLAUDE.md \
             --jq '.content' 2>/dev/null | base64 -d 2>/dev/null) || true
           # 取得失敗等でコンテンツが空のセクションはヘッダーごとスキップする。
-          # 空の「（自動注入）」見出しだけが CLAUDE.md に残り、ベンダーの
-          # コミットに混入する再発を防ぐ (Issue #1062, events PR #85)。
           POLICY_OK=false
           DEV_RULES_OK=false
           if [ -n "${POLICY//[[:space:]]/}" ]; then POLICY_OK=true; fi
           if [ -n "${DEV_RULES//[[:space:]]/}" ]; then DEV_RULES_OK=true; fi
           if [ "$POLICY_OK" = false ] && [ "$DEV_RULES_OK" = false ]; then
-            echo "::warning::Company policy and dev rules are both empty; skipping injection (CLAUDE.md left untouched)"
+            echo "::warning::Company policy and dev rules are both empty; nothing installed"
             exit 0
           fi
           if [ "$POLICY_OK" = false ]; then
@@ -110,7 +111,8 @@ jobs:
           if [ "$DEV_RULES_OK" = false ]; then
             echo "::warning::Dev rules are empty; skipping its section"
           fi
-          touch CLAUDE.md
+          DEST="$HOME/.claude/CLAUDE.md"
+          mkdir -p "$HOME/.claude"
           {
             if [ "$POLICY_OK" = true ]; then
               printf '\n\n---\n# MNML 会社方針（自動注入）\n\n'
@@ -120,9 +122,9 @@ jobs:
               printf '\n---\n# MNML 開発ルール（自動注入）\n\n'
               printf '%s\n' "$DEV_RULES"
             fi
-          } >> CLAUDE.md
-          LINES=$(wc -l < CLAUDE.md)
-          echo "✓ Injected sections (policy=${POLICY_OK}, dev_rules=${DEV_RULES_OK}, ${LINES} total lines in CLAUDE.md)"
+          } >> "$DEST"
+          LINES=$(wc -l < "$DEST")
+          echo "✓ Installed sections (policy=${POLICY_OK}, dev_rules=${DEV_RULES_OK}, ${LINES} total lines in user-level CLAUDE.md)"
 
       - name: Install first-party implementation skills (vendor session)
         env:
@@ -143,7 +145,8 @@ jobs:
               echo "WARN: SHA不一致 $skill/$file (expected=$expected_sha actual=$actual_sha) — スキルをスキップします"
               return 1
             fi
-            dest=".claude/skills/$skill/$file"
+            # Issue #6: CLAUDE.md と同じ理由で、リポジトリの .claude/ ではなくユーザー単位に置く
+            dest="$HOME/.claude/skills/$skill/$file"
             mkdir -p "$(dirname "$dest")"
             echo "$META" | jq -r '.content' | base64 -d > "$dest"
             [[ "$file" == scripts/* ]] && chmod +x "$dest"
