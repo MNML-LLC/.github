@@ -170,6 +170,30 @@ jobs:
             echo "✓ installed: subagent-driven-development"
           fi
 
+      # Issue #30: 開発AIに PR の説明を書いてもらう。
+      # 書く先は checkout の外 (RUNNER_TEMP) なので、コミットには入らない。
+      # 指示はユーザー単位の rules (~/.claude/rules/) に置き、リポジトリのファイルは触らない。
+      - name: Ask Claude to write a PR description
+        run: |
+          DESC_DIR="$RUNNER_TEMP/claude-pr"
+          mkdir -p "$DESC_DIR" "$HOME/.claude/rules"
+          cat > "$HOME/.claude/rules/pr-description.md" <<EOF
+          # PR の説明
+
+          コードを変えてコミットしたときは、最後に Write ツールで \`$DESC_DIR/description.md\` に PR の説明を書く。
+          質問に答えただけで何もコミットしていないときは書かない。
+
+          PR 全体の説明にする（既にある PR に追加で直したときも、今回の分だけでなく全体を書く）。入れるもの:
+
+          - Before / After: 使う人から見て何がどう変わるか
+          - 変えたファイルごとの要点
+          - 実行したコマンドと、その結果
+          - 確認していないこと、実行できなかったこと
+
+          Issue を閉じるかどうかはワークフローが決める。PR の説明にもコミットの説明にも、
+          「Closes」「Fixes」「Resolves」に Issue 番号を続けた書き方をしない。Issue に触れるときは「Refs」を使う。
+          EOF
+
       # Issue #2345 系列: 3 アカウント failover (thebotch → uki → ykfrost)
       # rate_limit / auth 失敗を検知したら次のトークンで再試行
       - name: Run Claude Code (attempt 1 — thebotch)
@@ -179,7 +203,7 @@ jobs:
         with:
           claude_code_oauth_token: ${{ secrets.CLAUDE_TOKEN_THEBOTCH || secrets.CLAUDE_CODE_OAUTH_TOKEN }}
           github_token: ${{ secrets.GH_ADMIN_PAT || github.token }}
-          claude_args: "--model claude-opus-4-7 --allowed-tools 'Bash(npm*),Bash(npx*),Bash(node*),Bash(yarn*),Bash(pnpm*),Bash(uv*),Bash(python*),Bash(python3*),Bash(pip*),Bash(ruff*),Bash(make*),Bash(git*)' ${{ inputs.extra_claude_args }}"
+          claude_args: "--model claude-opus-4-7 --allowed-tools 'Bash(npm*),Bash(npx*),Bash(node*),Bash(yarn*),Bash(pnpm*),Bash(uv*),Bash(python*),Bash(python3*),Bash(pip*),Bash(ruff*),Bash(make*),Bash(git*)' --add-dir '${{ runner.temp }}/claude-pr' ${{ inputs.extra_claude_args }}"
 
       - name: Run Claude Code (attempt 2 — uki, if attempt 1 not success)
         id: claude_a2
@@ -192,7 +216,7 @@ jobs:
         with:
           claude_code_oauth_token: ${{ secrets.CLAUDE_TOKEN_UKI }}
           github_token: ${{ secrets.GH_ADMIN_PAT || github.token }}
-          claude_args: "--model claude-opus-4-7 --allowed-tools 'Bash(npm*),Bash(npx*),Bash(node*),Bash(yarn*),Bash(pnpm*),Bash(uv*),Bash(python*),Bash(python3*),Bash(pip*),Bash(ruff*),Bash(make*),Bash(git*)' ${{ inputs.extra_claude_args }}"
+          claude_args: "--model claude-opus-4-7 --allowed-tools 'Bash(npm*),Bash(npx*),Bash(node*),Bash(yarn*),Bash(pnpm*),Bash(uv*),Bash(python*),Bash(python3*),Bash(pip*),Bash(ruff*),Bash(make*),Bash(git*)' --add-dir '${{ runner.temp }}/claude-pr' ${{ inputs.extra_claude_args }}"
 
       - name: Run Claude Code (attempt 3 — ykfrost, if attempt 2 not success)
         id: claude_a3
@@ -206,7 +230,7 @@ jobs:
         with:
           claude_code_oauth_token: ${{ secrets.CLAUDE_TOKEN_YKFROST }}
           github_token: ${{ secrets.GH_ADMIN_PAT || github.token }}
-          claude_args: "--model claude-opus-4-7 --allowed-tools 'Bash(npm*),Bash(npx*),Bash(node*),Bash(yarn*),Bash(pnpm*),Bash(uv*),Bash(python*),Bash(python3*),Bash(pip*),Bash(ruff*),Bash(make*),Bash(git*)' ${{ inputs.extra_claude_args }}"
+          claude_args: "--model claude-opus-4-7 --allowed-tools 'Bash(npm*),Bash(npx*),Bash(node*),Bash(yarn*),Bash(pnpm*),Bash(uv*),Bash(python*),Bash(python3*),Bash(pip*),Bash(ruff*),Bash(make*),Bash(git*)' --add-dir '${{ runner.temp }}/claude-pr' ${{ inputs.extra_claude_args }}"
 
       # 少なくとも1つが成功したか判定 (後続 step の互換のため steps.claude.conclusion を模擬)
       - name: Determine overall claude conclusion
@@ -245,8 +269,19 @@ jobs:
           GH_TOKEN: ${{ secrets.GH_ADMIN_PAT || github.token }}
           ISSUE_NUM: ${{ github.event.issue.number }}
           ISSUE_TITLE: ${{ github.event.issue.title }}
+          EVENT_LABELS: ${{ toJSON(github.event.issue.labels.*.name) }}
           REPO: ${{ github.repository }}
         run: |
+          # Issue #25: 複数の PR で進める親 Issue には parent-tracker ラベルを付ける。
+          # その場合は Refs にして、最初の PR のマージで親が閉じないようにする。
+          # 実行中にラベルが付くことがあるので今の値を見る。読めなければイベント時点の値を使う。
+          LABELS=$(gh api "repos/${REPO}/issues/${ISSUE_NUM}" --jq '.labels[].name' 2>/dev/null) \
+            || LABELS=$(jq -r '.[]' <<< "$EVENT_LABELS")
+          LINK_WORD="Closes"
+          if grep -qx 'parent-tracker' <<< "$LABELS"; then
+            LINK_WORD="Refs"
+          fi
+
           # 再委譲で同一 Issue のブランチが複数ある場合に備え、
           # タイムスタンプ suffix の辞書順で最新のブランチを選ぶ
           BRANCH=$(gh api "repos/${REPO}/branches" --paginate \
@@ -281,7 +316,7 @@ jobs:
             --base main \
             --head "$BRANCH" \
             --title "$ISSUE_TITLE" \
-            --body "Closes #${ISSUE_NUM}")
+            --body "${LINK_WORD} #${ISSUE_NUM}")
           PR_NUM=$(echo "$PR_URL" | rev | cut -d/ -f1 | rev)
           echo "Created PR #${PR_NUM} ($PR_URL)"
           echo "pr_number=${PR_NUM}" >> "$GITHUB_OUTPUT"
@@ -289,6 +324,52 @@ jobs:
           # 作成した PR URL を Issue にコメントで通知
           gh issue comment "$ISSUE_NUM" --repo "$REPO" \
             --body "🔀 PR を自動作成しました: ${PR_URL}"
+
+      # Issue #30: 開発AIが書いた説明を PR 本文に載せる。新しい PR、再実行、PR コメントからの起動で共通。
+      # ここが失敗しても、PR は今までどおり「Closes #N」だけの本文で残る。
+      - name: Fill in PR description
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ secrets.GH_ADMIN_PAT || github.token }}
+          # PR コメントからの起動では、コメントされた PR が対象
+          PR_NUM: ${{ steps.pr-create.outputs.pr_number || github.event.pull_request.number || (github.event.issue.pull_request && github.event.issue.number) || '' }}
+          REPO: ${{ github.repository }}
+          LC_ALL: C.UTF-8
+        run: |
+          SRC="$RUNNER_TEMP/claude-pr/description.md"
+          START='<!-- claude-pr-description:start -->'
+          END='<!-- claude-pr-description:end -->'
+
+          if [ -z "$PR_NUM" ]; then
+            echo "No pull request for this run; nothing to fill in"
+            exit 0
+          fi
+          if [ -L "$SRC" ] || [ ! -f "$SRC" ] || ! grep -q '[^[:space:]]' "$SRC"; then
+            echo "Claude did not write a description; leaving PR #${PR_NUM} as is"
+            exit 0
+          fi
+
+          # 閉じる Issue は、この説明の外にある 1 行だけで決める。
+          # 説明に「Closes #N」などが混ざると別の Issue や親 Issue が閉じるので Refs に直す。
+          DESC=$(grep -vxF -e "$START" -e "$END" "$SRC" | sed -E \
+            's~\b(close[sd]?|fix(e[sd])?|resolve[sd]?)(:?[[:space:]]+)(([[:alnum:]_.-]+/[[:alnum:]_.-]+)?#[0-9]+|GH-[0-9]+|https?://github\.com/[^[:space:]]+/(issues|pull)/[0-9]+)~Refs \4~gI')
+          # PR 本文の上限は 65,536 文字
+          DESC="${DESC:0:60000}"
+
+          CURRENT=$(gh api "repos/${REPO}/pulls/${PR_NUM}" --jq '.body // ""' | tr -d '\r')
+          BLOCK="${START}"$'\n'"${DESC}"$'\n'"${END}"
+          if [[ "$CURRENT" == *"$START"*"$END"* ]]; then
+            # 前に載せた説明だけを入れ替える。人が足した部分は残す
+            NEW="${CURRENT%%"$START"*}${BLOCK}${CURRENT#*"$END"}"
+          elif [[ "$CURRENT" =~ ^(Closes|Refs)\ #[0-9]+$ ]]; then
+            NEW="${BLOCK}"$'\n\n'"${CURRENT}"
+          else
+            echo "PR #${PR_NUM} has a description someone wrote; leaving it as is"
+            exit 0
+          fi
+
+          printf '%s\n' "$NEW" > "$RUNNER_TEMP/pr-body.md"
+          gh api -X PATCH "repos/${REPO}/pulls/${PR_NUM}" -F body=@"$RUNNER_TEMP/pr-body.md" --jq '.html_url'
 
       - name: Auto-merge (if labeled, after CI)
         if: |
@@ -380,6 +461,12 @@ jobs:
             | grep -oP '\d+' || true)
           if [ -z "$ISSUE_NUM" ]; then
             echo "No explicit closing keyword found in PR body; skipping issue close"
+            exit 0
+          fi
+          # Issue #25: 親 Issue は、本文に Closes と書かれた PR がマージされてもここでは閉じない
+          LABELS=$(gh api "repos/${REPO}/issues/${ISSUE_NUM}" --jq '.labels[].name')
+          if grep -qx 'parent-tracker' <<< "$LABELS"; then
+            echo "Issue #${ISSUE_NUM} has the parent-tracker label; leaving it open"
             exit 0
           fi
           echo "Closing issue #${ISSUE_NUM} (merged by PR #${PR_NUM})"
