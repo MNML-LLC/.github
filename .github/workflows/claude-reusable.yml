@@ -354,7 +354,13 @@ jobs:
           echo "Merged PR #${PR_NUM}"
 
   close-issue-on-merge:
-    if: github.event_name == 'pull_request' && github.event.pull_request.merged == true
+    # Issue #27: 部品の自動更新 (Dependabot) の PR 本文には、更新元の変更履歴が入る。
+    # そこに書かれた「close #13664」などは別のリポジトリの番号なので、このジョブは動かさない。
+    # github.actor はマージした人になるため、PR の作者で判定する。
+    if: |
+      github.event_name == 'pull_request' &&
+      github.event.pull_request.merged == true &&
+      github.event.pull_request.user.login != 'dependabot[bot]'
     runs-on: ubuntu-latest
     permissions:
       issues: write
