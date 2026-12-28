@@ -194,6 +194,43 @@ jobs:
           「Closes」「Fixes」「Resolves」に Issue 番号を続けた書き方をしない。Issue に触れるときは「Refs」を使う。
           EOF
 
+      # Issue #31: 開発AIが自分で作った PR の上でだけ、テスト・型の確認・ビルドを動かせるようにする。
+      # action は、作者が bot の PR をすべて「書き込み権限のない人の PR」とみなし、
+      # チェックアウトしたコードを動かすコマンドを禁止する (restrict_untrusted_prs)。
+      # 次のすべてに当てはまるときだけ外す。確認できないときは制限を残す。
+      #   - 非公開のリポジトリ（外の人が Issue やコメントを書けない）
+      #   - PR の作者が github-actions[bot]（このワークフローが作った PR）
+      #   - head が同じリポジトリの claude/issue- ブランチ（fork は対象外。push には書き込み権限が要る）
+      # 外したときも、action の既定の禁止リストのうちテストとビルドに要らないものは --disallowedTools で残す。
+      - name: Allow tests on Claude's own PR
+        id: own_pr
+        if: |
+          (github.event_name == 'issue_comment' && github.event.issue.pull_request != null) ||
+          github.event_name == 'pull_request_review_comment'
+        env:
+          GH_TOKEN: ${{ secrets.GH_ADMIN_PAT || github.token }}
+          PR_NUM: ${{ github.event.pull_request.number || github.event.issue.number }}
+          IS_PRIVATE: ${{ github.event.repository.private }}
+          REPO: ${{ github.repository }}
+        run: |
+          OWN=$(gh api "repos/${REPO}/pulls/${PR_NUM}" --jq '
+            .state == "open"
+            and .user.login == "github-actions[bot]"
+            and .head.repo.full_name == .base.repo.full_name
+            and (.head.ref | startswith("claude/issue-"))') || OWN=false
+          if [ "$IS_PRIVATE" != "true" ] || [ "$OWN" != "true" ]; then
+            echo "Keeping the default restriction on PR #${PR_NUM}"
+            exit 0
+          fi
+
+          ALLOW='Bash(pnpm install),Bash(pnpm install --frozen-lockfile),Bash(pnpm lint),Bash(pnpm typecheck),Bash(pnpm test),Bash(pnpm build),Bash(pnpm -r lint),Bash(pnpm -r typecheck),Bash(pnpm -r test),Bash(pnpm -r build),Bash(npm ci),Bash(npm test),Bash(npm run lint),Bash(npm run typecheck),Bash(npm run build),Bash(pytest:*)'
+          DENY='Bash(pnpm dlx:*),Bash(pnpm exec:*),Bash(pnpx:*),Bash(npm exec:*),Bash(npm x:*),Bash(npx:*),Bash(yarn dlx:*),Bash(yarn exec:*),Bash(node:*),Bash(ts-node:*),Bash(tsx:*),Bash(bun:*),Bash(bunx:*),Bash(deno:*),Bash(python:*),Bash(python3:*),Bash(pip:*),Bash(pip3:*),Bash(pipenv:*),Bash(poetry:*),Bash(uv:*),Bash(uvx:*),Bash(make:*),Bash(just:*),Bash(task:*),Bash(docker:*),Bash(perl:*),Bash(php:*),Bash(ruby:*),Bash(bash:*),Bash(dash:*),Bash(sh:*),Bash(zsh:*),Bash(git config:*),Bash(git -c:*)'
+          {
+            echo "restrict=false"
+            echo "args=--allowedTools '${ALLOW}' --disallowedTools '${DENY}'"
+          } >> "$GITHUB_OUTPUT"
+          echo "PR #${PR_NUM} was opened by this workflow; allowing tests, type checks and builds"
+
       # Issue #2345 系列: 3 アカウント failover (thebotch → uki → ykfrost)
       # rate_limit / auth 失敗を検知したら次のトークンで再試行
       - name: Run Claude Code (attempt 1 — thebotch)
@@ -203,7 +240,8 @@ jobs:
         with:
           claude_code_oauth_token: ${{ secrets.CLAUDE_TOKEN_THEBOTCH || secrets.CLAUDE_CODE_OAUTH_TOKEN }}
           github_token: ${{ secrets.GH_ADMIN_PAT || github.token }}
-          claude_args: "--model claude-opus-4-7 --allowed-tools 'Bash(npm*),Bash(npx*),Bash(node*),Bash(yarn*),Bash(pnpm*),Bash(uv*),Bash(python*),Bash(python3*),Bash(pip*),Bash(ruff*),Bash(make*),Bash(git*)' --add-dir '${{ runner.temp }}/claude-pr' ${{ inputs.extra_claude_args }}"
+          claude_args: "--model claude-opus-4-7 --allowed-tools 'Bash(npm*),Bash(npx*),Bash(node*),Bash(yarn*),Bash(pnpm*),Bash(uv*),Bash(python*),Bash(python3*),Bash(pip*),Bash(ruff*),Bash(make*),Bash(git*)' --add-dir '${{ runner.temp }}/claude-pr' ${{ steps.own_pr.outputs.args }} ${{ inputs.extra_claude_args }}"
+          restrict_untrusted_prs: ${{ steps.own_pr.outputs.restrict || 'true' }}
 
       - name: Run Claude Code (attempt 2 — uki, if attempt 1 not success)
         id: claude_a2
@@ -216,7 +254,8 @@ jobs:
         with:
           claude_code_oauth_token: ${{ secrets.CLAUDE_TOKEN_UKI }}
           github_token: ${{ secrets.GH_ADMIN_PAT || github.token }}
-          claude_args: "--model claude-opus-4-7 --allowed-tools 'Bash(npm*),Bash(npx*),Bash(node*),Bash(yarn*),Bash(pnpm*),Bash(uv*),Bash(python*),Bash(python3*),Bash(pip*),Bash(ruff*),Bash(make*),Bash(git*)' --add-dir '${{ runner.temp }}/claude-pr' ${{ inputs.extra_claude_args }}"
+          claude_args: "--model claude-opus-4-7 --allowed-tools 'Bash(npm*),Bash(npx*),Bash(node*),Bash(yarn*),Bash(pnpm*),Bash(uv*),Bash(python*),Bash(python3*),Bash(pip*),Bash(ruff*),Bash(make*),Bash(git*)' --add-dir '${{ runner.temp }}/claude-pr' ${{ steps.own_pr.outputs.args }} ${{ inputs.extra_claude_args }}"
+          restrict_untrusted_prs: ${{ steps.own_pr.outputs.restrict || 'true' }}
 
       - name: Run Claude Code (attempt 3 — ykfrost, if attempt 2 not success)
         id: claude_a3
@@ -230,7 +269,8 @@ jobs:
         with:
           claude_code_oauth_token: ${{ secrets.CLAUDE_TOKEN_YKFROST }}
           github_token: ${{ secrets.GH_ADMIN_PAT || github.token }}
-          claude_args: "--model claude-opus-4-7 --allowed-tools 'Bash(npm*),Bash(npx*),Bash(node*),Bash(yarn*),Bash(pnpm*),Bash(uv*),Bash(python*),Bash(python3*),Bash(pip*),Bash(ruff*),Bash(make*),Bash(git*)' --add-dir '${{ runner.temp }}/claude-pr' ${{ inputs.extra_claude_args }}"
+          claude_args: "--model claude-opus-4-7 --allowed-tools 'Bash(npm*),Bash(npx*),Bash(node*),Bash(yarn*),Bash(pnpm*),Bash(uv*),Bash(python*),Bash(python3*),Bash(pip*),Bash(ruff*),Bash(make*),Bash(git*)' --add-dir '${{ runner.temp }}/claude-pr' ${{ steps.own_pr.outputs.args }} ${{ inputs.extra_claude_args }}"
+          restrict_untrusted_prs: ${{ steps.own_pr.outputs.restrict || 'true' }}
 
       # 少なくとも1つが成功したか判定 (後続 step の互換のため steps.claude.conclusion を模擬)
       - name: Determine overall claude conclusion
