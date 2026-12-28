@@ -276,6 +276,29 @@ jobs:
             exit 0
           fi
 
+          # Issue #28: 同じ Issue の PR が別のブランチで開いていれば、2 本目は作らない。
+          # 再委譲のたびに新しいブランチができるので、ブランチ名の一致だけでは重複に気づけない。
+          # pr_number は空にして、開いている PR が今回の実行で自動マージされないようにする。
+          if ! OPEN_PRS=$(gh api "repos/${REPO}/pulls?state=open&per_page=100" --paginate \
+            --jq ".[] | select(.head.repo.full_name == \"${REPO}\") | select(.head.ref | startswith(\"claude/issue-${ISSUE_NUM}-\")) | .html_url"); then
+            echo "::warning::開いている PR の一覧を取得できませんでした。重複の確認をせずに PR を作成します"
+            OPEN_PRS=""
+          fi
+          if [ -n "$OPEN_PRS" ]; then
+            echo "既存 PR が見つかりました: ${OPEN_PRS}"
+            echo "pr_number=" >> "$GITHUB_OUTPUT"
+            # メンションを入れると、このコメントで開発AIがまた起動するので書かない
+            gh issue comment "$ISSUE_NUM" --repo "$REPO" --body "$(cat <<EOF
+          ⏭️ この Issue の PR が既に開いているため、新しい PR は作りませんでした。
+
+          ${OPEN_PRS}
+
+          今回の変更はブランチ [\`${BRANCH}\`](${GITHUB_SERVER_URL}/${REPO}/compare/main...${BRANCH}) に残しています。続きの依頼は、開いている PR にコメントしてください。
+          EOF
+          )"
+            exit 0
+          fi
+
           PR_URL=$(gh pr create \
             --repo "$REPO" \
             --base main \
